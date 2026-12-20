@@ -53,8 +53,7 @@ Usage: getcsound.sh [OPTIONS]
 Options:
   --help       Show this help without downloading anything.
   --release    Install the installer published with the latest GitHub release
-               instead of the latest successful csound_builds workflow run
-               (macOS; Linux always installs from a release).
+               instead of the latest successful csound_builds workflow run.
   --verbose    Show download URLs, debug information, and checksums (Linux).
   --no-risset  Do not install risset and do not ask about it
   -y           Non-interactive: do not prompt; install csound (defaults to a
@@ -173,24 +172,33 @@ github_api_get() {
     curl -fsSL -o "$out" "$url"
 }
 
-# download_file URL OUTFILE
+# download_file URL OUTFILE [TOKEN]
 #
 # Download a large archive, showing a progress bar when stderr is a
 # terminal and staying silent otherwise (so CI logs stay clean).
 # Transient failures (dropped connections, brief nightly.link throttling) are
 # retried a few times with a linearly increasing delay.
+# When TOKEN is given, it is sent as a Bearer token (for GitHub API downloads).
 # Note: curl's -s (silent) suppresses --progress-bar, so the two
 # must not be combined.
 download_file() {
-    local url=$1 out=$2
+    local url=$1 out=$2 token="${3:-}"
     local attempt delay
     for ((attempt = 1; attempt <= 3; attempt++)); do
         if [[ -t 2 ]]; then
-            if curl -fL --progress-bar -o "$out" "$url"; then
+            if [[ -n "$token" ]]; then
+                if curl -fL --progress-bar -H "Authorization: Bearer ${token}" -o "$out" "$url"; then
+                    return 0
+                fi
+            elif curl -fL --progress-bar -o "$out" "$url"; then
                 return 0
             fi
         else
-            if curl -fsSL -o "$out" "$url"; then
+            if [[ -n "$token" ]]; then
+                if curl -fsSL -H "Authorization: Bearer ${token}" -o "$out" "$url"; then
+                    return 0
+                fi
+            elif curl -fsSL -o "$out" "$url"; then
                 return 0
             fi
         fi
@@ -234,6 +242,123 @@ ask_choice() {
 
 command_exists() {
     command -v "$1" >/dev/null 2>&1
+}
+
+# ─── Existing Csound detection ─────────────────────────────────────
+# csound_version_from_binary BIN
+#
+# Print the Csound version reported by `BIN --version` (e.g. 7.1.0), or
+# "unknown" when it cannot be determined.
+csound_version_from_binary() {
+    local bin="$1" output version
+    output=$("$bin" --version 2>&1 || true)
+    version=$(printf '%s\n' "$output" \
+        | sed -n 's/.*[Cc]sound version \([^ ]*\).*/\1/p' \
+        | sed -n '1p')
+    printf '%s' "${version:-unknown}"
+}
+
+# macos_downloaded_version PKG_PATH ARTIFACT_NAME
+#
+# Determine the version of the downloaded macOS package from its file name,
+# with the workflow artifact name and release tag as fallbacks.
+macos_downloaded_version() {
+    local pkg_path="$1" artifact_name="$2"
+    local pkg_name version
+    pkg_name=$(basename "$pkg_path")
+    case "$pkg_name" in
+        *-universal.pkg)
+            version=${pkg_name%-universal.pkg}
+            version=$(printf '%s' "$version" | sed 's/^[^0-9]*//')
+            if [[ -n "$version" ]]; then
+                printf '%s' "$version"
+                return
+            fi
+            ;;
+    esac
+    case "$artifact_name" in
+        csound-*-*-macosx)
+            version=${artifact_name#csound-}
+            version=${version%-macosx}
+            version=${version%-*}
+            printf '%s' "$version"
+            return
+            ;;
+    esac
+    if [[ -n "${RELEASE_TAG:-}" && "${RELEASE_TAG:-}" != "latest" ]]; then
+        printf '%s' "${RELEASE_TAG#v}"
+        return
+    fi
+    printf 'unknown'
+}
+
+# confirm_existing_csound DOWNLOADED_VERSION
+#
+# In interactive mode, detect an existing Csound installation (in PATH or the
+# standard platform install locations), report where it is and how its version
+# compares with the downloaded version, and ask for confirmation before
+# overwriting it. Sets EXISTING_CSOUND_FOUND. Returns 1 when the user cancels.
+confirm_existing_csound() {
+    local downloaded_version="${1:-unknown}"
+    local path version seen installed_any first_path
+    installed_any=false
+    first_path=""
+    seen=$'\n'
+
+    EXISTING_CSOUND_FOUND=false
+    while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+        [[ -f "$path" && -x "$path" ]] || continue
+        case "$seen" in
+            *$'\n'"$path"$'\n'*) continue ;;
+        esac
+        seen="${seen}${path}"$'\n'
+        installed_any=true
+        if [[ -z "$first_path" ]]; then
+            first_path="$path"
+        fi
+        version=$(csound_version_from_binary "$path")
+        warn "Csound is already installed at ${path} (version ${version})."
+        if [[ -n "$downloaded_version" && "$downloaded_version" != "unknown" ]]; then
+            if [[ "$version" == "unknown" ]]; then
+                info "Downloaded version: ${downloaded_version}."
+            elif [[ "$version" == "$downloaded_version" ]]; then
+                info "The installed version matches the downloaded version (${downloaded_version})."
+            else
+                warn "The installed version (${version}) differs from the downloaded version (${downloaded_version})."
+            fi
+        fi
+    done < <(
+        if command_exists csound; then
+            command -v csound
+        fi
+        case "${OS:-}" in
+            Darwin)
+                printf '%s\n' \
+                    /Applications/Csound/csound \
+                    /usr/local/bin/csound \
+                    /opt/homebrew/bin/csound
+                ;;
+            Linux)
+                printf '%s\n' \
+                    /usr/local/bin/csound \
+                    /usr/bin/csound \
+                    "$HOME/.local/csound/csound"
+                ;;
+        esac
+    )
+
+    if [ "$installed_any" = true ]; then
+        EXISTING_CSOUND_FOUND=true
+        if [ "$AUTO_YES" = true ] || [[ ! -t 0 ]]; then
+            return 0
+        fi
+        if ! ask_yes_no "Csound is already installed at ${first_path}. Continue and overwrite it?"; then
+            info "Installation cancelled."
+            return 1
+        fi
+    fi
+    return 0
 }
 
 # ─── risset installation ───────────────────────────────────────────
@@ -364,10 +489,20 @@ run_portable_installer() {
         exit 1
     fi
 
+    DOWNLOADED_VERSION=$(csound_version_from_binary "$CSOUND_BIN")
+    EXISTING_CSOUND_FOUND=false
     debug "Source directory: $source_dir"
 
     if [ -n "$INSTALL_MODE_ARG" ]; then
         INSTALL_MODE="$INSTALL_MODE_ARG"
+    fi
+
+    # ─── Check for an existing Csound installation ────────────────
+    # Do this before asking whether to install for the user or system-wide.
+    if [ "$AUTO_YES" != true ] && [[ -t 0 ]]; then
+        if ! confirm_existing_csound "$DOWNLOADED_VERSION"; then
+            exit 0
+        fi
     fi
 
     # ─── Choose installation mode ─────────────────────────────────
@@ -387,21 +522,6 @@ run_portable_installer() {
         INSTALL_MODE="system"
     elif [ -z "${INSTALL_MODE:-}" ]; then
         INSTALL_MODE=$(ask_choice "Installation mode")
-    fi
-
-    # ─── Check for an existing Csound installation ────────────────
-    if command_exists csound; then
-        EXISTING_CSOUND=$(command -v csound)
-        USER_CSOUND="$USER_CSOUND_PATH/csound"
-
-        warn "csound is already available at $EXISTING_CSOUND"
-
-        if [ "$INSTALL_MODE" = "user" ] && [ "$EXISTING_CSOUND" = "$USER_CSOUND" ]; then
-            info "The existing csound is the user-local installation target."
-        elif ! ask_yes_no "A new installation might conflict with the existing csound. Proceed?"; then
-            info "Installation cancelled."
-            exit 0
-        fi
     fi
 
     # ─── System-wide installation ─────────────────────────────────
@@ -444,7 +564,7 @@ run_portable_installer() {
             CONFLICT=true
         fi
 
-        if [ "$CONFLICT" = true ]; then
+        if [ "$CONFLICT" = true ] && [ "$EXISTING_CSOUND_FOUND" != true ]; then
             if ! ask_yes_no "One or more target files/directories already exist. Overwrite?"; then
                 info "Installation cancelled."
                 exit 0
@@ -527,7 +647,7 @@ run_portable_installer() {
             CONFLICT=true
         fi
 
-        if [ "$CONFLICT" = true ]; then
+        if [ "$CONFLICT" = true ] && [ "$EXISTING_CSOUND_FOUND" != true ]; then
             if ! ask_yes_no "One or more target directories already exist. Overwrite?"; then
                 info "Installation cancelled."
                 exit 0
@@ -745,13 +865,19 @@ install_linux() {
 #
 # The official Csound 7 macOS installer is produced by the "csound_builds"
 # workflow of the csound/csound repository on the "develop" branch (Csound 7).
-# It is uploaded as a workflow artifact named csound-7.*-macos* containing a
-# universal .pkg, which we install with macOS's "installer" command.
+# The .pkg artifact is named csound-7.*-macosx; the separate *-bundle artifact
+# only contains a framework bundle and no .pkg, so it must not be selected.
+# Artifacts are downloaded via the nightly.link mirror and installed with
+# macOS's "installer" command. Downloaded archives are checked for an actual
+# .pkg before installing, and the installer falls back to the next matching
+# artifact or an older successful workflow run if an artifact is empty or
+# otherwise unusable.
 #
-# GitHub Actions artifacts cannot be downloaded anonymously, so the archive is
-# fetched through the nightly.link mirror. Installation runs under sudo: an
-# interactive terminal is used when available so that sudo can prompt for the
-# password, otherwise the install proceeds if sudo is passwordless.
+# GitHub Actions artifacts require authentication to download directly, so
+# the artifact is fetched from the GitHub API when a token is available, with
+# the nightly.link mirror as an anonymous fallback. Installation runs under
+# sudo: an interactive terminal is used when available so that sudo can prompt
+# for the password, otherwise the install proceeds if sudo is passwordless.
 #
 # Trust model:
 #   - The artifact is downloaded over HTTPS and installed unmodified.
@@ -759,6 +885,64 @@ install_linux() {
 #     cannot be verified independently. The mirror (nightly.link) serves the
 #     artifact bytes as produced by the workflow run.
 # ═══════════════════════════════════════════════════════════════════
+# try_macos_artifact NAME URL TAG [API_URL]
+#
+# Download and extract a macOS artifact, then look for a .pkg inside it.
+# When API_URL is given and a GitHub token is available, the artifact is
+# downloaded directly from the GitHub API (which avoids depending on the
+# nightly.link mirror); URL is used as a fallback.
+# Returns 0 and sets PKG when a .pkg was found; otherwise warns and returns 1.
+# Extracted data and archives live under TMP_DIR and are cleaned up on exit.
+try_macos_artifact() {
+    local name="$1" url="$2" tag="$3" api_url="${4:-}"
+    local zip_file="${TMP_DIR}/${tag}.zip"
+    local extract_dir="${TMP_DIR}/${tag}-extracted"
+    local candidate downloaded=false
+
+    PKG=""
+    info "Using artifact: ${name}"
+    if [[ -n "$api_url" && -n "${GH_TOKEN:-}" ]]; then
+        verbose "GitHub API download URL: ${api_url}"
+        info "Downloading ${name}..."
+        if download_file "$api_url" "$zip_file" "$GH_TOKEN"; then
+            downloaded=true
+        else
+            warn "GitHub API download failed for ${name}; trying nightly.link..."
+        fi
+    fi
+    if [ "$downloaded" = false ]; then
+        verbose "Download URL: ${url}"
+        info "Downloading ${name}..."
+        if ! download_file "$url" "$zip_file"; then
+            warn "Failed to download ${name}."
+            return 1
+        fi
+    fi
+    ok "Download complete: ${zip_file}"
+    if [[ ! -s "$zip_file" ]]; then
+        warn "Downloaded archive for ${name} is empty."
+        return 1
+    fi
+
+    mkdir -p "$extract_dir"
+    info "Extracting ${name}..."
+    if ! ditto -x -k "$zip_file" "$extract_dir"; then
+        warn "Failed to extract ${name}; the archive may be corrupted or empty."
+        return 1
+    fi
+
+    while IFS= read -r -d '' candidate; do
+        PKG="$candidate"
+        break
+    done < <(find "$extract_dir" -name '*.pkg' -type f -print0)
+
+    if [[ -z "$PKG" ]]; then
+        warn "No .pkg was found inside ${name}."
+        return 1
+    fi
+    return 0
+}
+
 install_macos() {
     require_command curl
     require_command mktemp
@@ -782,8 +966,8 @@ install_macos() {
 
     # With -y no prompts are shown, so a terminal is not required. Otherwise
     # reconnect stdin to the terminal (e.g. when executed via curl | bash) so
-    # that the risset prompt can read from it.
-    if [[ ! -t 0 ]] && [ "$AUTO_YES" != true ] && [ "$RISSET" != "no" ]; then
+    # that the existing-Csound and risset prompts can read from it.
+    if [[ ! -t 0 ]] && [ "$AUTO_YES" != true ]; then
         if (exec 3<>/dev/tty) 2>/dev/null; then
             exec < /dev/tty
         fi
@@ -796,7 +980,7 @@ install_macos() {
     REPO="${CSOUND7_REPO:-csound/csound}"
     WORKFLOW="${CSOUND7_WORKFLOW:-csound_builds.yml}"
     BRANCH="${CSOUND7_MACOS_BRANCH:-develop}"
-    ARTIFACT_GLOB="${CSOUND7_MACOS_ASSET:-csound-7.*-macos*}"
+    ARTIFACT_GLOB="${CSOUND7_MACOS_ASSET:-csound-7.*-macosx}"
 
     # Use a token for the GitHub API queries when one is available (from the
     # environment, e.g. GITHUB_TOKEN on CI, or as a fallback from `gh auth
@@ -807,7 +991,7 @@ install_macos() {
     TMP_DIR=$(mktemp -d)
     trap 'rm -rf "$TMP_DIR"' EXIT
 
-    ZIP_FILE="${TMP_DIR}/macos.zip"
+    PKG=""
 
     if ((USE_RELEASE)); then
         # ─── Resolve the latest release ─────────────────────────────
@@ -835,10 +1019,21 @@ install_macos() {
         info "Using release: ${RELEASE_TAG}"
         ARTIFACT_NAME="csound-macos-${RELEASE_TAG}.zip"
         DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${RELEASE_TAG}/${ARTIFACT_NAME}"
+
+        if ! try_macos_artifact "$ARTIFACT_NAME" "$DOWNLOAD_URL" "macos-release"; then
+            error "No .pkg was found inside ${ARTIFACT_NAME}."
+            error "The downloaded archive may be empty, corrupted, or missing a .pkg."
+            exit 1
+        fi
     else
-        # ─── Resolve the latest successful workflow run ─────────────
+        # ─── Resolve successful workflow run(s) ─────────────────────
+        # Try a few recent successful runs so an empty or broken artifact in
+        # the latest run does not make the installation fail.
         RUN_ID="${CSOUND7_MACOS_RUN_ID:-}"
-        if [[ -z "$RUN_ID" ]]; then
+        RUN_IDS=()
+        if [[ -n "$RUN_ID" ]]; then
+            RUN_IDS=("$RUN_ID")
+        else
             info "Looking for the latest successful ${WORKFLOW} run on branch '${BRANCH}' of ${REPO}..."
             RUNS_URL="https://api.github.com/repos/${REPO}/actions/workflows/${WORKFLOW}/runs?branch=${BRANCH}&event=push&per_page=30"
             verbose "Runs URL: ${RUNS_URL}"
@@ -848,88 +1043,101 @@ install_macos() {
                 api_error_hint
                 exit 1
             fi
-            RUN_ID=$(awk '
+            while IFS= read -r id; do
+                [[ -n "$id" ]] || continue
+                RUN_IDS+=("$id")
+                if (( ${#RUN_IDS[@]} >= 3 )); then
+                    break
+                fi
+            done < <(awk '
                 /^      "id":/          { id = $2; gsub(/[",]/, "", id) }
                 /^      "conclusion":/  { c = $2; gsub(/[",]/, "", c)
-                                          if (c == "success" && id != "") { print id; exit } }
+                                          if (c == "success" && id != "") { print id; id = "" } }
             ' "$TMP_DIR/runs.json")
-            if [[ -z "$RUN_ID" ]]; then
+            if (( ${#RUN_IDS[@]} == 0 )); then
                 error "No successful ${WORKFLOW} run found on branch '${BRANCH}' of ${REPO}."
                 error "Runs URL: ${RUNS_URL}"
                 exit 1
             fi
         fi
-        info "Using workflow run: ${RUN_ID}"
 
-        # ─── Resolve the matching artifact ──────────────────────────
-        ARTIFACT_NAME="${CSOUND7_MACOS_ARTIFACT:-}"
-        if [[ -z "$ARTIFACT_NAME" ]]; then
-            ARTIFACTS_URL="https://api.github.com/repos/${REPO}/actions/runs/${RUN_ID}/artifacts?per_page=100"
-            verbose "Artifacts URL: ${ARTIFACTS_URL}"
-            if ! github_api_get "$ARTIFACTS_URL" "$TMP_DIR/artifacts.json"; then
-                error "Failed to list the artifacts of run ${RUN_ID}."
-                error "URL: ${ARTIFACTS_URL}"
-                api_error_hint
-                exit 1
+        FOUND_PKG=false
+        for RUN_ID in "${RUN_IDS[@]}"; do
+            info "Using workflow run: ${RUN_ID}"
+
+            # ─── Resolve matching artifacts ─────────────────────────
+            ARTIFACT_NAMES=()
+            ARTIFACT_IDS=()
+            EXACT_ARTIFACT="${CSOUND7_MACOS_ARTIFACT:-}"
+            if [[ -n "$EXACT_ARTIFACT" ]]; then
+                ARTIFACT_NAMES=("$EXACT_ARTIFACT")
+                ARTIFACT_IDS=("")
+            else
+                ARTIFACTS_URL="https://api.github.com/repos/${REPO}/actions/runs/${RUN_ID}/artifacts?per_page=100"
+                verbose "Artifacts URL: ${ARTIFACTS_URL}"
+                if ! github_api_get "$ARTIFACTS_URL" "$TMP_DIR/artifacts-${RUN_ID}.json"; then
+                    warn "Failed to list the artifacts of run ${RUN_ID}."
+                    continue
+                fi
+                while IFS=$'\t' read -r artifact_id artifact_name; do
+                    # intentional glob match against the artifact name
+                    # shellcheck disable=SC2254
+                    case "$artifact_name" in
+                        $ARTIFACT_GLOB)
+                            ARTIFACT_NAMES+=("$artifact_name")
+                            ARTIFACT_IDS+=("$artifact_id")
+                            ;;
+                    esac
+                done < <(awk '
+                    /^      "id":/ { a = $2; gsub(/[",]/, "", a) }
+                    /^      "name":/ { n = $0; sub(/^[^"]*"name": "/, "", n); sub(/",?$/, "", n) }
+                    /^      "expired":/ { e = $0; sub(/^[^"]*"expired": /, "", e); sub(/,?$/, "", e)
+                                          if (e == "false") print a "\t" n }
+                ' "$TMP_DIR/artifacts-${RUN_ID}.json")
+                if (( ${#ARTIFACT_NAMES[@]} == 0 )); then
+                    warn "No artifact matching '${ARTIFACT_GLOB}' was found in run ${RUN_ID}."
+                    continue
+                fi
             fi
-            while IFS= read -r name; do
-                # intentional glob match against the artifact name
-                # shellcheck disable=SC2254
-                case "$name" in
-                    $ARTIFACT_GLOB)
-                        ARTIFACT_NAME="$name"
-                        break
-                        ;;
-                esac
-            done < <(awk '
-                /^      "name":/ { n = $0; sub(/^[^"]*"name": "/, "", n); sub(/",?$/, "", n) }
-                /^      "expired":/ { e = $0; sub(/^[^"]*"expired": /, "", e); sub(/,?$/, "", e)
-                                      if (e == "false") print n }
-            ' "$TMP_DIR/artifacts.json")
-            if [[ -z "$ARTIFACT_NAME" ]]; then
-                error "No artifact matching '${ARTIFACT_GLOB}' was found in run ${RUN_ID}."
-                exit 1
+
+            # ─── Download and validate candidates ───────────────────
+            # Prefer the authenticated GitHub API; nightly.link is a fallback
+            # for unauthenticated runs (or when the token cannot download).
+            for i in "${!ARTIFACT_NAMES[@]}"; do
+                ARTIFACT_NAME="${ARTIFACT_NAMES[$i]}"
+                ARTIFACT_ID="${ARTIFACT_IDS[$i]}"
+                DOWNLOAD_URL="https://nightly.link/${REPO}/actions/runs/${RUN_ID}/${ARTIFACT_NAME}.zip"
+                API_URL=""
+                if [[ -n "$ARTIFACT_ID" ]]; then
+                    API_URL="https://api.github.com/repos/${REPO}/actions/artifacts/${ARTIFACT_ID}/zip"
+                fi
+                if try_macos_artifact "$ARTIFACT_NAME" "$DOWNLOAD_URL" "macos-${RUN_ID}-${i}" "$API_URL"; then
+                    FOUND_PKG=true
+                    break
+                fi
+                warn "Skipping ${ARTIFACT_NAME} and trying another artifact..."
+            done
+            if [ "$FOUND_PKG" = true ]; then
+                break
             fi
+            warn "No usable macOS artifact was found in run ${RUN_ID}."
+        done
+
+        if [ "$FOUND_PKG" != true ]; then
+            error "No usable macOS .pkg artifact was found matching '${ARTIFACT_GLOB}'."
+            error "Downloads may have failed, or the artifact may be empty, corrupted, or missing a .pkg."
+            exit 1
         fi
-        info "Using artifact: ${ARTIFACT_NAME}"
-
-        # ─── Download via nightly.link ──────────────────────────────
-        # GitHub Actions artifacts cannot be downloaded anonymously, so the
-        # archive is fetched through the nightly.link mirror.
-        DOWNLOAD_URL="https://nightly.link/${REPO}/actions/runs/${RUN_ID}/${ARTIFACT_NAME}.zip"
-    fi
-
-    verbose "Download URL: ${DOWNLOAD_URL}"
-    info "Downloading ${ARTIFACT_NAME}..."
-    if ! download_file "$DOWNLOAD_URL" "$ZIP_FILE"; then
-        error "Failed to download ${ARTIFACT_NAME}"
-        error "URL: ${DOWNLOAD_URL}"
-        exit 1
-    fi
-    ok "Download complete: ${ZIP_FILE}"
-
-    # ─── Extract ────────────────────────────────────────────────────
-    EXTRACT_DIR="${TMP_DIR}/extracted"
-    mkdir -p "$EXTRACT_DIR"
-    info "Extracting ${ARTIFACT_NAME}..."
-    if ! ditto -x -k "$ZIP_FILE" "$EXTRACT_DIR"; then
-        error "Failed to extract ${ARTIFACT_NAME}"
-        exit 1
-    fi
-
-    # ─── Locate the .pkg ────────────────────────────────────────────
-    PKG=""
-    while IFS= read -r -d '' candidate; do
-        PKG="$candidate"
-        break
-    done < <(find "$EXTRACT_DIR" -name '*.pkg' -type f -print0)
-
-    if [[ -z "$PKG" ]]; then
-        error "No .pkg was found inside ${ARTIFACT_NAME}"
-        exit 1
     fi
 
     info "Package: $(basename "$PKG")"
+
+    DOWNLOADED_VERSION=$(macos_downloaded_version "$PKG" "$ARTIFACT_NAME")
+    if [ "$AUTO_YES" != true ] && [[ -t 0 ]]; then
+        if ! confirm_existing_csound "$DOWNLOADED_VERSION"; then
+            exit 0
+        fi
+    fi
 
     # ─── Install ────────────────────────────────────────────────────
     if ((SUDO_NONINTERACTIVE)); then
