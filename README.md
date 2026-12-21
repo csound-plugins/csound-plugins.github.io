@@ -1,6 +1,6 @@
 # csound-plugins.github.io
 
-Source of the Csound Plugins website, built with mkdocs. 
+Source of the Csound Plugins website, built with [Zensical](https://zensical.org/).
 The rendered site is published to <https://csound-plugins.github.io/>.
 
 ## Local development
@@ -9,11 +9,12 @@ The rendered site is published to <https://csound-plugins.github.io/>.
 python -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
-mkdocs serve
+zensical serve
 ```
 
 ## Publishing
 
-    $ mkdocs gh-deploy
-
-   
+```sh
+zensical build --strict
+ghp-import -n -p -f site
+```
