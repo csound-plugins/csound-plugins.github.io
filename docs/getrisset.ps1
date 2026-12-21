@@ -12,26 +12,30 @@
 
     With verbose output:
         & ([scriptblock]::Create((irm https://csound-plugins.github.io/getrisset.ps1))) --verbose
+
+    Quiet mode (no output unless an error occurs):
+        & ([scriptblock]::Create((irm https://csound-plugins.github.io/getrisset.ps1))) --quiet
 #>
 
 $ErrorActionPreference = 'Stop'
 
 # --- Output helpers ------------------------------------------------
 $VerboseOutput = $false
+$Quiet = $false
 
 function Write-Info {
     param([string]$Message)
-    Write-Host "Info: $Message"
+    if (-not $Quiet) { Write-Host "Info: $Message" }
 }
 
 function Write-Ok {
     param([string]$Message)
-    Write-Host "OK: $Message"
+    if (-not $Quiet) { Write-Host "OK: $Message" }
 }
 
 function Write-Warn {
     param([string]$Message)
-    Write-Host "Warning: $Message"
+    if (-not $Quiet) { Write-Host "Warning: $Message" }
 }
 
 function Write-Err {
@@ -45,17 +49,23 @@ function Write-VerboseLine {
 }
 
 # --- Argument parsing ----------------------------------------------
-# Parse manually so both `--verbose` (matching getrisset.sh) and the
-# PowerShell-style `-Verbose` / `-v` are accepted.
+# Parse manually so both `--verbose` / `--quiet` (matching getrisset.sh) and
+# the PowerShell-style aliases are accepted.
 foreach ($arg in $args) {
     switch ([string]$arg) {
         { $_ -in '--verbose', '-verbose', '-v' } { $VerboseOutput = $true }
+        { $_ -in '--quiet', '-quiet', '-q' }     { $Quiet = $true }
         default {
             Write-Err "Unknown option: $arg"
-            [Console]::Error.WriteLine('Usage: getrisset.ps1 [--verbose]')
+            [Console]::Error.WriteLine('Usage: getrisset.ps1 [--verbose] [--quiet]')
             exit 1
         }
     }
+}
+
+if ($VerboseOutput -and $Quiet) {
+    Write-Err 'Options --verbose and --quiet are mutually exclusive.'
+    exit 1
 }
 
 # --- uv resolution -------------------------------------------------
@@ -107,12 +117,18 @@ if (-not $UV) {
     Write-Info 'uv not found. Installing uv...'
     Write-VerboseLine 'Downloading installer from https://astral.sh/uv/install.ps1'
     try {
-        $oldVerbosePreference = $VerbosePreference
-        if ($VerboseOutput) { $VerbosePreference = 'Continue' }
-        try {
-            Invoke-RestMethod -Uri 'https://astral.sh/uv/install.ps1' | Invoke-Expression
-        } finally {
-            $VerbosePreference = $oldVerbosePreference
+        if ($Quiet) {
+            & {
+                Invoke-RestMethod -Uri 'https://astral.sh/uv/install.ps1' | Invoke-Expression
+            } *> $null
+        } else {
+            $oldVerbosePreference = $VerbosePreference
+            if ($VerboseOutput) { $VerbosePreference = 'Continue' }
+            try {
+                Invoke-RestMethod -Uri 'https://astral.sh/uv/install.ps1' | Invoke-Expression
+            } finally {
+                $VerbosePreference = $oldVerbosePreference
+            }
         }
     } catch {
         Write-Err "Failed to install uv: $($_.Exception.Message)"
@@ -142,7 +158,11 @@ try {
 Write-Info 'Installing risset...'
 Write-VerboseLine "Running: $UV tool install risset"
 try {
-    & $UV tool install risset
+    if ($Quiet) {
+        & $UV tool install risset *> $null
+    } else {
+        & $UV tool install risset
+    }
     if ($LASTEXITCODE -ne 0) {
         Write-Err "Failed to install risset (exit code $LASTEXITCODE)."
         exit 1
@@ -173,9 +193,11 @@ if ((Test-Path -LiteralPath $RissetBin -PathType Leaf) -and
     Write-Info "Open a new terminal, or add $ToolBinDir to PATH, to run risset."
 }
 
-Write-Ok 'risset installed.'
-Write-Host ''
-Write-Host 'To update risset later, run:'
-Write-Host ''
-Write-Host '    uv tool upgrade risset'
-Write-Host ''
+if (-not $Quiet) {
+    Write-Ok 'risset installed.'
+    Write-Host ''
+    Write-Host 'To update risset later, run:'
+    Write-Host ''
+    Write-Host '    uv tool upgrade risset'
+    Write-Host ''
+}
