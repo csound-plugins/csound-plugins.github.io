@@ -1,4 +1,5 @@
 # Csound Plugins
 
-Welcome to the csound-plugins organisation documentation 
+Welcome to the csound-plugins organisation documentation.
+
 
