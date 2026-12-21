@@ -1,0 +1,37 @@
+[project]
+site_name = "Csound Plugins"
+site_description = "Plugins and tools for the Csound programming language"
+# site_url = "https://csound-plugins.github.io/"
+copyright = "Copyright &copy; csound-plugins contributors &mdash; the plugins are released under the GNU Lesser General Public License."
+use_directory_urls = false
+
+extra_css = [
+  "css/material-extra.css",
+]
+
+[project.theme]
+variant = "classic"
+language = "en"
+features = [
+  "navigation.expand",
+  "navigation.indexes",
+  "navigation.top",
+  "toc.follow",
+]
+
+[project.theme.palette]
+scheme = "default"
+primary = "teal"
+accent = "teal"
+
+[project.plugins]
+search = {}
+
+[project.markdown_extensions]
+admonition = {}
+attr_list = {}
+md_in_html = {}
+pymdownx.details = {}
+pymdownx.highlight.use_pygments = true
+pymdownx.highlight.pygments_lang_class = true
+pymdownx.superfences = {}
